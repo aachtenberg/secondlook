@@ -255,9 +255,30 @@ def test_postgres_put_if_live(pg_url):
     assert st.PostgresStorage(pg_url).version_of(K) == "1"
 
 
-def test_postgres_ddl_adds_the_version_column_only_when_missing():
-    """ALTER needs the owner even with IF NOT EXISTS, so the check comes first and a read-write role keeps working."""
-    from dbtriage.storage import PostgresStorage
+class FakePg:
+    """Answers the two setup queries and records every statement."""
 
-    ddl = " ".join(c for c in PostgresStorage.__init__.__code__.co_consts if isinstance(c, str))
-    assert "information_schema.columns" in ddl and "ADD COLUMN IF NOT EXISTS" not in ddl
+    def __init__(self, version, has_column):
+        self.version, self.has_column, self.ran = version, has_column, []
+
+    def execute(self, sql, params=()):
+        self.ran.append(sql)
+        row = (self.version,) if sql == "SELECT version()" else (1,) if self.has_column else None
+        return type("Cur", (), {"fetchone": lambda _self: row})()
+
+
+def test_postgres_adds_the_version_column_only_when_missing():
+    """ALTER needs the owner even with IF NOT EXISTS, so the check comes first and a read-write role keeps working."""
+    there, missing = FakePg("PostgreSQL 17.0", True), FakePg("PostgreSQL 17.0", False)
+    st.PostgresStorage._add_version(there)
+    st.PostgresStorage._add_version(missing)
+    assert "information_schema.columns" in there.ran[0] and not any("ALTER" in q for q in there.ran)
+    assert missing.ran[-1].startswith("ALTER TABLE dbtriage_objects ADD COLUMN")
+
+
+def test_key_collation_is_left_out_on_cockroachdb():
+    pg, crdb = FakePg("PostgreSQL 17.0 on x86_64", True), FakePg("CockroachDB CCL v26.4.3 (x86_64)", True)
+    st.PostgresStorage._create_table(pg)
+    st.PostgresStorage._create_table(crdb)
+    assert 'key text COLLATE "C" PRIMARY KEY' in pg.ran[-1]
+    assert "key text PRIMARY KEY" in crdb.ran[-1] and "COLLATE" not in crdb.ran[-1]

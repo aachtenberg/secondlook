@@ -427,25 +427,35 @@ def is_unavailable(exc: BaseException) -> bool:
 
 class PostgresStorage(Storage):
     """Objects in one table of a Postgres-compatible database. JSON objects go into a jsonb column (queryable:
-    trends, SQL history, search), everything else (AWR/ADDM text, triage.md) into bytea. The key column uses the
-    C collation so prefix listing is an index range scan."""
+    trends, SQL history, search), everything else (AWR/ADDM text, triage.md) into bytea. The key column sorts by
+    byte (the C collation on PostgreSQL) so prefix listing is an index range scan."""
 
     TABLE = "dbtriage_objects"
 
     def __init__(self, url: str):
         from dbtriage.pgstore import PgClient
 
-        self.client = PgClient(url, [
-            f"CREATE TABLE IF NOT EXISTS {self.TABLE} (key text COLLATE \"C\" PRIMARY KEY, doc jsonb, data bytea,"
-            " updated_at timestamptz NOT NULL DEFAULT now(), CHECK ((doc IS NULL) <> (data IS NULL)))",
-            # the row's version for the conditional write; added to tables created before it existed. Checked first,
-            # because ALTER needs the table's owner even when the column is already there, and a store role with
-            # only SELECT/INSERT/UPDATE must keep working once the owner has run this once.
-            "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()"
-            f" AND table_name = '{self.TABLE}' AND column_name = 'version') THEN"
-            f" ALTER TABLE {self.TABLE} ADD COLUMN version bigint NOT NULL DEFAULT 1; END IF; END $$",
-        ])
+        self.client = PgClient(url, [self._create_table, self._add_version])
         self.where = self.client.where
+
+    @classmethod
+    def _create_table(cls, conn) -> None:
+        # CockroachDB has no "C" collation and needs none: its strings already sort by byte
+        crdb = "CockroachDB" in conn.execute("SELECT version()").fetchone()[0]
+        collate = "" if crdb else ' COLLATE "C"'
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {cls.TABLE} (key text{collate} PRIMARY KEY, doc jsonb, data bytea,"
+                     " updated_at timestamptz NOT NULL DEFAULT now(), CHECK ((doc IS NULL) <> (data IS NULL)))")
+
+    @classmethod
+    def _add_version(cls, conn) -> None:
+        """The row's version for the conditional write; added to tables created before it existed. Checked first,
+        because ALTER needs the table's owner even when the column is already there, and a store role with only
+        SELECT/INSERT/UPDATE must keep working once the owner has run this once. Checked from here and not in a DO
+        block, because CockroachDB does not allow ALTER TABLE inside one."""
+        if conn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()"
+                        " AND table_name = %s AND column_name = 'version'", (cls.TABLE,)).fetchone() is None:
+            # IF NOT EXISTS: another process may add it between the check and here
+            conn.execute(f"ALTER TABLE {cls.TABLE} ADD COLUMN IF NOT EXISTS version bigint NOT NULL DEFAULT 1")
 
     def _run(self, sql: str, params: tuple = (), fetch: str | None = None):
         try:
