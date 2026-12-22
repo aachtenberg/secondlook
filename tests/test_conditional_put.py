@@ -258,12 +258,12 @@ def test_postgres_put_if_live(pg_url):
 class FakePg:
     """Answers the two setup queries and records every statement."""
 
-    def __init__(self, version, has_column):
-        self.version, self.has_column, self.ran = version, has_column, []
+    def __init__(self, version, there):
+        self.version, self.there, self.ran = version, there, []  # there: the table or column being checked for
 
     def execute(self, sql, params=()):
         self.ran.append(sql)
-        row = (self.version,) if sql == "SELECT version()" else (1,) if self.has_column else None
+        row = (self.version,) if sql == "SELECT version()" else (1,) if self.there else None
         return type("Cur", (), {"fetchone": lambda _self: row})()
 
 
@@ -277,7 +277,7 @@ def test_postgres_adds_the_version_column_only_when_missing():
 
 
 def test_key_collation_is_left_out_on_cockroachdb():
-    pg, crdb = FakePg("PostgreSQL 17.0 on x86_64", True), FakePg("CockroachDB CCL v26.4.3 (x86_64)", True)
+    pg, crdb = FakePg("PostgreSQL 17.0 on x86_64", False), FakePg("CockroachDB CCL v26.4.3 (x86_64)", False)
     st.PostgresStorage._create_table(pg)
     st.PostgresStorage._create_table(crdb)
     assert 'key text COLLATE "C" PRIMARY KEY' in pg.ran[-1]

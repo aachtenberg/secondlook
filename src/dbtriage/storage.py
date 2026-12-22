@@ -440,10 +440,13 @@ class PostgresStorage(Storage):
 
     @classmethod
     def _create_table(cls, conn) -> None:
+        from dbtriage.pgstore import ensure_table
+
         # CockroachDB has no "C" collation and needs none: its strings already sort by byte
         crdb = "CockroachDB" in conn.execute("SELECT version()").fetchone()[0]
         collate = "" if crdb else ' COLLATE "C"'
-        conn.execute(f"CREATE TABLE IF NOT EXISTS {cls.TABLE} (key text{collate} PRIMARY KEY, doc jsonb, data bytea,"
+        ensure_table(conn, cls.TABLE,
+                     f"CREATE TABLE IF NOT EXISTS {cls.TABLE} (key text{collate} PRIMARY KEY, doc jsonb, data bytea,"
                      " updated_at timestamptz NOT NULL DEFAULT now(), CHECK ((doc IS NULL) <> (data IS NULL)))")
 
     @classmethod

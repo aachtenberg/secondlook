@@ -104,10 +104,11 @@ class _PgSettings:
     """The overlay as one jsonb row per section in table dbtriage_settings."""
 
     def __init__(self, url: str):
-        from dbtriage.pgstore import PgClient
+        from dbtriage.pgstore import PgClient, ensure_table
 
-        self.client = PgClient(url, ["CREATE TABLE IF NOT EXISTS dbtriage_settings (section text PRIMARY KEY, data jsonb NOT NULL,"
-                                     " updated_at timestamptz NOT NULL DEFAULT now())"])
+        self.client = PgClient(url, [lambda conn: ensure_table(
+            conn, "dbtriage_settings", "CREATE TABLE IF NOT EXISTS dbtriage_settings (section text PRIMARY KEY,"
+            " data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())")])
         self.where = self.client.where
 
     def read(self) -> dict:

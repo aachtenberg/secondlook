@@ -95,5 +95,11 @@ compare with and is reviewed on its own.
 `DBTRIAGE_NO_SPOOL=1` turns the spool off. A `file://` store is not covered: a local disk or NFS share has its own
 failure modes, and a hung NFS mount will still block.
 
+### The Postgres role
+
+The first connection creates the tables, so it needs `CREATE` on the schema. After that, the role can be a
+smaller one: `USAGE` on the schema, and `SELECT`, `INSERT` and `UPDATE` on `dbtriage_objects` and, when settings are
+kept there too, `dbtriage_settings`. An upgrade that adds a column needs the table's owner to connect once.
+
 The live Postgres tests run when `DBTRIAGE_TEST_PG_URL` names a database; they work in a throwaway schema.
 The same tests run against CockroachDB when the URL names one.

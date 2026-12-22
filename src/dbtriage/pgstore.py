@@ -39,6 +39,15 @@ def split_url(url: str) -> tuple[str, str | None]:
     return urlunparse(u._replace(scheme="postgresql", query=rest)), schema
 
 
+def ensure_table(conn, table: str, create: str) -> None:
+    """Run the CREATE TABLE only when the table is not there. PostgreSQL wants CREATE on the schema even for CREATE
+    TABLE IF NOT EXISTS on an existing table, and a role with only SELECT/INSERT/UPDATE must work once the owner has
+    connected once. `create` keeps its IF NOT EXISTS: another process may create the table after the check."""
+    if conn.execute("SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = %s",
+                    (table,)).fetchone() is None:
+        conn.execute(create)
+
+
 class PgClient:
     """One autocommit connection shared by the web server's threads behind a lock; reconnects once on a broken
     connection; every call has a hard deadline. Fine for this workload (small, infrequent writes; reads of a few
