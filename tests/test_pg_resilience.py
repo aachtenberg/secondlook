@@ -166,6 +166,43 @@ def test_postgres_settings_live(pg_url, tmp_path):
     assert json.loads((tmp_path / "c.json").read_text())["web"] == {"brand": "Acme"} and oct((tmp_path / "c.json").stat().st_mode)[-3:] == "600"
 
 
+def test_postgres_role_without_create_live(pg_url, tmp_path, monkeypatch):
+    """Once the owner has made the tables, a role that may only read and write rows can use the store and settings."""
+    import psycopg
+
+    PostgresStorage(pg_url).put("a/1.txt", b"owner")
+    Settings(pg_url, cache=tmp_path / "owner.json").put_web({"brand": "Owner"})
+    schema = pg_url.rsplit("schema=", 1)[1]
+    role = f"{schema}_rw"
+    with psycopg.connect(PG.replace("postgres://", "postgresql://", 1), autocommit=True) as c:
+        c.execute(f'CREATE ROLE "{role}"')
+        try:
+            c.execute(f'GRANT "{role}" TO CURRENT_USER')
+            c.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO "{role}"')
+            c.execute(f'GRANT SELECT, INSERT, UPDATE ON "{schema}".dbtriage_objects, "{schema}".dbtriage_settings TO "{role}"')
+            connect = psycopg.connect
+
+            def as_role(*a, **kw):  # SET ROLE, not a login: CockroachDB's insecure mode has no passwords
+                conn = connect(*a, **kw)
+                conn.execute(f'SET ROLE "{role}"')
+                return conn
+
+            monkeypatch.setattr(psycopg, "connect", as_role)
+            st = PostgresStorage(pg_url)
+            assert st.client.run("SELECT current_user", (), "one") == (role,)
+            st.put("a/2.txt", b"rw")
+            assert st.list_keys("a/") == ["a/1.txt", "a/2.txt"]
+            s = Settings(pg_url, cache=tmp_path / "rw.json")
+            assert s.degraded is None and s.data["web"] == {"brand": "Owner"}
+            s.put_web({"brand": "RW"})
+            monkeypatch.undo()
+            assert Settings(pg_url, cache=tmp_path / "again.json").data["web"] == {"brand": "RW"}
+        finally:
+            c.execute(f'REVOKE ALL ON "{schema}".dbtriage_objects, "{schema}".dbtriage_settings FROM "{role}"')
+            c.execute(f'REVOKE ALL ON SCHEMA "{schema}" FROM "{role}"')
+            c.execute(f'DROP ROLE "{role}"')
+
+
 def test_copy_store_and_settings_cli(pg_url, tmp_path, monkeypatch):
     from dbtriage.cli import main
 
