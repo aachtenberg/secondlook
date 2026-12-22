@@ -1,8 +1,8 @@
 """Shared plumbing for keeping dbtriage's own data in PostgreSQL (snapshot store and settings).
 
 Any Postgres-compatible server works: plain PostgreSQL, Aurora/RDS, Cloud SQL, AlloyDB, Azure Database
-for PostgreSQL, and wire-compatible engines (CockroachDB, YugabyteDB) since only plain SQL is used:
-CREATE TABLE IF NOT EXISTS, INSERT ... ON CONFLICT, bytea and jsonb.
+for PostgreSQL. CockroachDB works too (live tests run against a single node of v26.4). Other wire-compatible
+engines such as YugabyteDB are untested. The SQL is CREATE TABLE IF NOT EXISTS, INSERT ... ON CONFLICT, bytea and jsonb.
 
 URL: postgres://user:pass@host:5432/db?sslmode=require&schema=dbtriage
   schema   optional; tables are created there (CREATE SCHEMA IF NOT EXISTS is attempted, then search_path set)
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 SCHEMES = ("postgres", "postgresql")
@@ -43,7 +44,8 @@ class PgClient:
     connection; every call has a hard deadline. Fine for this workload (small, infrequent writes; reads of a few
     hundred rows)."""
 
-    def __init__(self, url: str, ddl: list[str]):
+    def __init__(self, url: str, ddl: list[str | Callable]):
+        """ddl runs on every connect: statements, or functions given the connection when the SQL depends on the server."""
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$", split_url(url)[1] or "public"):
             raise SystemExit("postgres url: schema must be a plain identifier")
         self.url, self.ddl = url, ddl
@@ -65,8 +67,11 @@ class PgClient:
             except psycopg.Error:
                 pass  # no CREATE privilege: the schema must already exist
             conn.execute(f'SET search_path TO "{schema}"')
-        for stmt in self.ddl:
-            conn.execute(stmt)
+        for step in self.ddl:
+            if callable(step):
+                step(conn)
+            else:
+                conn.execute(step)
         return conn
 
     DEADLINE_S = 5.0  # hard cap per call: a frozen server or a blackholed network must not hang a page

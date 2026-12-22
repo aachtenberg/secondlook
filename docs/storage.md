@@ -10,7 +10,7 @@ Every snapshot, review and discussion is kept in one store. You pick it with a U
 | `file:///var/lib/dbtriage` | a local disk, or an NFS or SMB share used by several servers | file permissions |
 | `s3://bucket/prefix` | AWS S3, or anything S3-compatible: MinIO, Ceph, versitygw (set `AWS_ENDPOINT_URL`) | the usual AWS chain: environment, profile, or the role on the workload. A daily session token is part of that chain, and a long-running process re-reads the credentials file when it changes |
 | `az://container/prefix` | Azure Blob Storage (install with `uv sync --extra azure`) | `AZURE_STORAGE_CONNECTION_STRING`, or `AZURE_STORAGE_ACCOUNT` with a SAS token or a managed identity |
-| `postgres://user@host:5432/db?schema=dbtriage` | any PostgreSQL-compatible database: PostgreSQL, RDS or Aurora, Cloud SQL, AlloyDB, Azure Database for PostgreSQL, CockroachDB, YugabyteDB | `PGPASSWORD` or `~/.pgpass` is best; a password in the URL works and is always shown masked |
+| `postgres://user@host:5432/db?schema=dbtriage` | PostgreSQL, RDS or Aurora, Cloud SQL, AlloyDB, Azure Database for PostgreSQL, or CockroachDB (tested on a single node of v26.4). Other PostgreSQL-compatible databases, YugabyteDB among them, are untested | `PGPASSWORD` or `~/.pgpass` is best; a password in the URL works and is always shown masked |
 
 Each snapshot is a prefix, `<engine>/<database>/<date>/<time>/`, holding `manifest.json`, `summary.json`, `raw.json`,
 `compare.json`, `triage.json`, `triage.md`, any engine report (`awr.txt`) and the `chat/` threads. One object sits
@@ -96,3 +96,4 @@ compare with and is reviewed on its own.
 failure modes, and a hung NFS mount will still block.
 
 The live Postgres tests run when `DBTRIAGE_TEST_PG_URL` names a database; they work in a throwaway schema.
+The same tests run against CockroachDB when the URL names one.
