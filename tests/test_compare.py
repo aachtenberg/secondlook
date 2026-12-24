@@ -310,3 +310,51 @@ def test_a_reset_just_before_the_snapshot_is_known_but_has_no_rate():
 def test_deadlocks_in_a_window_without_a_length_are_reported():
     awr = {"engine": "oracle", "metrics_kind": "interval", "captured_at": T0.isoformat(), "load_profile": {"deadlocks": 1}}
     assert "deadlocks" in {f["kind"] for f in compare(awr, None)["findings"]}
+
+
+def test_one_counter_falling_under_a_known_start_is_not_a_reset():
+    """SQL Server's blks_hit is lookups less reads: it falls in a window that reads a lot, and nothing restarted."""
+    start = "2026-11-01T00:00:00"
+    a = snap(0, {}, {"blks_hit": 99000, "blks_read": 1000, "batch_requests": 1000, "deadlocks": 2}, reset=start)
+    b = snap(60, {}, {"blks_hit": 70000, "blks_read": 80000, "batch_requests": 5000, "deadlocks": 3}, reset=start)
+    iv = interval_between(a, b)
+    assert iv["counters_reset"] is False and iv["elapsed_s"] == 3600
+    assert iv["load_profile"]["batch_requests"] == 4000 and iv["load_profile"]["deadlocks"] == 1
+    assert iv["load_profile"]["blks_hit"] == 70000
+
+
+def test_the_reset_note_leaves_query_store_statements_out():
+    def qs(minutes, calls, start):
+        s = snap(minutes, {"q": (calls, calls * 50)}, reset=start)
+        window = {"start": (T0 + timedelta(minutes=minutes - 60)).isoformat(), "end": s["captured_at"]}
+        return dict(s, top_sql_kind="interval", top_sql_window=window)
+
+    out = compare(qs(120, 14400, "2026-11-05T11:30:00"), qs(60, 3600, "2026-11-01T00:00:00"), qs(0, 3600, "2026-11-01T00:00:00"))
+    assert out["load_profile"]["xact_commit"]["current_per_s"] is None  # the load restarted at an unknown time
+    assert out["sql"]["changed"][0]["calls_pct"] == 300 and "compared as usual" in out["current"]["note"]
+
+
+def test_mysql_start_does_not_move_with_the_time_a_collect_takes(monkeypatch):
+    from types import SimpleNamespace
+
+    from dbtriage.collectors import mysql
+
+    clock = [T0]
+
+    class Cursor:
+        def execute(self, sql, args=None):
+            self.sql = sql
+            if "performance_schema" in sql:
+                clock[0] += timedelta(seconds=40)  # a slow collect
+
+        def fetchall(self):
+            return [{"Variable_name": "Uptime", "Value": "1000"}] if "global status" in self.sql else []
+
+        def fetchone(self):
+            return {"db": "app"}
+
+    monkeypatch.setattr(mysql, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(mysql, "connect", lambda target: SimpleNamespace(cursor=Cursor, close=lambda: None))
+    target = SimpleNamespace(name="m", top_n=5, extra={})
+    summary = mysql.MySQLCollector(target).collect(SimpleNamespace(as_dict=dict)).summary
+    assert summary["counters_since"] == (T0 - timedelta(seconds=1000)).isoformat()

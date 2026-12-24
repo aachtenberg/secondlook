@@ -145,7 +145,8 @@ def _span_s(window: dict | None) -> float | None:
         return None
 
 
-SAME_START_S = 60  # MySQL's start is the clock less a whole-second uptime, so one start reads a little differently each time
+SAME_START_S = 60  # MySQL's start is the clock less a whole-second uptime, so one start reads a little differently each time;
+#                    snapshots from before the clock was read beside the uptime are also off by how long the collect took
 MIN_COVERAGE_S = 300  # counters that ran for less than this since a reset are this window's, but too few to take a rate from
 
 
@@ -158,7 +159,9 @@ def _counters(a: dict, b: dict, elapsed: float) -> tuple[bool, float | None]:
     moved = sa != sb
     if moved and sa and sb:
         moved = abs((_ts(sb) - _ts(sa)).total_seconds()) > SAME_START_S
-    fell = any(v is not None and la.get(k) is not None and v < la[k] for k, v in lb.items() if not _is_gauge(k))
+    # a counter that fell tells of a reset only when there is no start to go by: SQL Server's blks_hit is lookups less
+    # reads, which falls in any window that reads a lot, and one status counter can be cleared on its own
+    fell = not (sa and sb) and any(v is not None and la.get(k) is not None and v < la[k] for k, v in lb.items() if not _is_gauge(k))
     if not moved and not fell:
         return False, elapsed
     try:
@@ -187,8 +190,8 @@ def interval_between(a: dict, b: dict) -> dict:
         va = la.get(k)
         if _is_gauge(k) or vb is None:
             lp[k] = vb
-        elif va is None or reset:
-            lp[k] = vb  # counters restarted: the later value is the whole interval
+        elif va is None or reset or vb < va:
+            lp[k] = vb  # counters (or this one) restarted: the later value is all there is
         else:
             lp[k] = round(vb - va, 3)
     hits, reads = lp.get("blks_hit") or 0, lp.get("blks_read") or 0
@@ -290,6 +293,8 @@ def diff(ref: dict | None, cur: dict, changes: list[dict] | None = None, correla
             covered = iv.get("covered_s")
             out[side]["note"] = (RESET_NOTE if iv["elapsed_s"] else RESET_UNKNOWN_NOTE if covered is None
                                  else RESET_SHORT_NOTE.format(covered))
+            if iv.get("sql_elapsed_s"):
+                out[side]["note"] += SQL_WINDOW_NOTE
         if iv and iv.get("sql_window"):  # Query Store: the statements cover their intervals, not the snapshots' span
             out[side]["sql_window"] = iv["sql_window"]
     findings: list[dict] = out["findings"]
@@ -488,6 +493,7 @@ def diff(ref: dict | None, cur: dict, changes: list[dict] | None = None, correla
 
 
 RESET_NOTE = "The counters started over inside this window: its counts and rates cover elapsed_s, the time since then."
+SQL_WINDOW_NOTE = " Not so the SQL: its counts and rates are Query Store's own, over sql_window, and are compared as usual."
 RESET_SHORT_NOTE = ("The counters started over {:.0f} s before the end of this window: its counts are what happened since then, "
                     "too short a time to take a rate from.")
 RESET_UNKNOWN_NOTE = ("The counters started over inside this window, and how long they had run is not known: its counts are "
