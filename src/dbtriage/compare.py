@@ -146,13 +146,13 @@ def _span_s(window: dict | None) -> float | None:
 
 
 SAME_START_S = 60  # MySQL's start is the clock less a whole-second uptime, so one start reads a little differently each time
-MIN_COVERAGE_S = 300  # counters that ran for less than this since a reset say nothing about a usual rate
+MIN_COVERAGE_S = 300  # counters that ran for less than this since a reset are this window's, but too few to take a rate from
 
 
 def _counters(a: dict, b: dict, elapsed: float) -> tuple[bool, float | None]:
     """(reset, covered): whether b's counters started over since a, and how many seconds b's values then cover. None
     when that is not known: no reset time (PostgreSQL after a crash), one from before a (another server answered, with
-    a history of its own), one without a time zone, or too short a time to take a rate from."""
+    a history of its own) or one without a time zone."""
     sa, sb = a.get("counters_since"), b.get("counters_since")
     la, lb = a["load_profile"], b["load_profile"]
     moved = sa != sb
@@ -165,7 +165,7 @@ def _counters(a: dict, b: dict, elapsed: float) -> tuple[bool, float | None]:
         covered = (_ts(b["captured_at"]) - _ts(sb)).total_seconds() if sb else None
     except TypeError:  # SQL Server and Oracle give the start on the database's own clock, without its zone
         covered = None
-    return True, covered if covered is not None and MIN_COVERAGE_S <= covered <= elapsed else None
+    return True, covered if covered is not None and 0 <= covered <= elapsed else None
 
 
 def interval_between(a: dict, b: dict) -> dict:
@@ -176,9 +176,11 @@ def interval_between(a: dict, b: dict) -> dict:
     (top_sql_window) rather than the time between the snapshots. The load profile and waits are still differenced.
 
     When the counters started over in between, b's values are all there is, and elapsed_s is the time they cover, not
-    the time between the snapshots. It is None when that is not known, and then nothing gets a rate."""
+    the time between the snapshots. It is None when that is not known or under MIN_COVERAGE_S, and then nothing gets a
+    rate; covered_s keeps the time whenever it is known."""
     elapsed = (_ts(b["captured_at"]) - _ts(a["captured_at"])).total_seconds()
-    reset, elapsed = _counters(a, b, elapsed)
+    reset, covered = _counters(a, b, elapsed)
+    elapsed = covered if not reset or (covered or 0) >= MIN_COVERAGE_S else None
     la, lb = a["load_profile"], b["load_profile"]
     lp: dict[str, Any] = {"elapsed_s": elapsed}
     for k, vb in lb.items():
@@ -224,7 +226,7 @@ def interval_between(a: dict, b: dict) -> dict:
 
     return {
         "snapshot": b.get("id"), "baseline": a.get("id"),
-        "start": a["captured_at"], "end": b["captured_at"], "elapsed_s": elapsed, "counters_reset": reset,
+        "start": a["captured_at"], "end": b["captured_at"], "elapsed_s": elapsed, "counters_reset": reset, "covered_s": covered,
         "load_profile": lp, "sql": sql, **sql_kind, "waits": _wait_shares(waits),
         "tables": tables, "sessions": b.get("sessions", []), "findings": b.get("findings", []),
         # both ends: a parameter changed inside this window is the change that sits beside its regression
@@ -285,7 +287,9 @@ def diff(ref: dict | None, cur: dict, changes: list[dict] | None = None, correla
     for side, iv in (("current", cur), ("reference", ref)):
         if iv and iv.get("counters_reset"):
             out[side]["counters_reset"] = True
-            out[side]["note"] = RESET_NOTE if iv["elapsed_s"] else RESET_UNKNOWN_NOTE
+            covered = iv.get("covered_s")
+            out[side]["note"] = (RESET_NOTE if iv["elapsed_s"] else RESET_UNKNOWN_NOTE if covered is None
+                                 else RESET_SHORT_NOTE.format(covered))
         if iv and iv.get("sql_window"):  # Query Store: the statements cover their intervals, not the snapshots' span
             out[side]["sql_window"] = iv["sql_window"]
     findings: list[dict] = out["findings"]
@@ -395,7 +399,8 @@ def diff(ref: dict | None, cur: dict, changes: list[dict] | None = None, correla
         findings.append(_f(across_restart(45), "cache_hit_drop", f"Cache hit ratio fell from {ref_v('cache_hit_ratio'):.1%} to {cur_v('cache_hit_ratio'):.1%}",
                            "more physical reads: check new seq scans, plan changes or a larger working set",
                            {"before": ref_v("cache_hit_ratio"), "after": cur_v("cache_hit_ratio")}))
-    if (cur_v("deadlocks") or 0) > 0 and ec:  # without a known time they are a running total, not this window's
+    running_total = cur.get("counters_reset") and cur.get("covered_s") is None  # over an unknown time, not this window
+    if (cur_v("deadlocks") or 0) > 0 and not running_total:
         findings.append(_f(60, "deadlocks", f"{cur_v('deadlocks')} deadlock(s) in the window", "", {"deadlocks": cur_v("deadlocks")}))
     for k, label in (("temp_bytes", "temp file bytes"), ("temp_files", "temp files"), ("tmp_disk_tables", "on-disk temp tables"),
                      ("sorts_disk", "disk sorts"), ("row_lock_waits", "row lock waits"), ("hard_parses", "hard parses")):
@@ -483,6 +488,8 @@ def diff(ref: dict | None, cur: dict, changes: list[dict] | None = None, correla
 
 
 RESET_NOTE = "The counters started over inside this window: its counts and rates cover elapsed_s, the time since then."
+RESET_SHORT_NOTE = ("The counters started over {:.0f} s before the end of this window: its counts are what happened since then, "
+                    "too short a time to take a rate from.")
 RESET_UNKNOWN_NOTE = ("The counters started over inside this window, and how long they had run is not known: its counts are "
                       "running totals, so they have no rate and are not compared by volume.")
 COUNTS_NOTE = ("Every count here (sql, tables, waits, load_profile current and reference) is what happened inside its "

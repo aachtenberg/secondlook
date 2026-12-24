@@ -294,3 +294,19 @@ def test_shares_moving_across_a_restart_are_low():
     c["wait_events"] = [{"class": "Lock", "event": "y", "count": 50}]
     found = {f["kind"]: f["severity"] for f in compare(c, b, a)["findings"]}
     assert found["wait_shift"] == "low" and found["cache_hit_drop"] == "low"
+
+
+def test_a_reset_just_before_the_snapshot_is_known_but_has_no_rate():
+    a = snap(0, {"q1": (90000, 90000)}, {"xact_commit": 90000})
+    b = snap(60, {"q1": (240, 240)}, {"xact_commit": 240, "deadlocks": 2}, reset=(T0 + timedelta(minutes=56)).isoformat())
+    iv = interval_between(a, b)
+    assert iv["counters_reset"] is True and iv["elapsed_s"] is None and iv["covered_s"] == 240
+    out = compare(b, a)
+    assert "240 s before the end" in out["current"]["note"] and "not known" not in out["current"]["note"]
+    assert out["load_profile"]["xact_commit"]["current_per_s"] is None
+    assert "deadlocks" in {f["kind"] for f in out["findings"]}  # they happened in this window
+
+
+def test_deadlocks_in_a_window_without_a_length_are_reported():
+    awr = {"engine": "oracle", "metrics_kind": "interval", "captured_at": T0.isoformat(), "load_profile": {"deadlocks": 1}}
+    assert "deadlocks" in {f["kind"] for f in compare(awr, None)["findings"]}
