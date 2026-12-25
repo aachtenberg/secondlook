@@ -47,6 +47,7 @@ class MySQLCollector:
             variables = {r["Variable_name"].lower(): r["Value"] for r in cur.fetchall()}
             cur.execute("show global status where variable_name in (%s)" % ",".join(["%s"] * len(STATUS)), STATUS)
             status = {r["Variable_name"]: num(r["Value"]) for r in cur.fetchall()}
+            status_at = utcnow()  # beside the uptime: after the slower queries below, the start would move by their time
             cur.execute("select database() as db")
             dbname = cur.fetchone()["db"] or "(all)"
 
@@ -83,7 +84,7 @@ class MySQLCollector:
             conn.close()
 
         uptime = status.get("Uptime") or 0
-        since = (utcnow() - timedelta(seconds=uptime)).isoformat() if uptime else None
+        since = (status_at - timedelta(seconds=uptime)).isoformat() if uptime else None
         reqs, reads = status.get("Innodb_buffer_pool_read_requests") or 0, status.get("Innodb_buffer_pool_reads") or 0
         ps = 1_000_000_000  # performance_schema timers are picoseconds; /1e9 -> ms
 

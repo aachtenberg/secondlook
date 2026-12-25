@@ -233,3 +233,130 @@ def test_band_from_other_window_lengths_is_noted_not_compared():
         "the current window is 0.2h long and the band is built from 1.0h windows, so they are not compared"
     assert not any("band" in f["evidence"] for f in out["findings"])
     assert compare(s2, s1, s0)["band"] is None  # every existing caller: the key is there, empty
+
+
+def test_a_start_time_that_jitters_is_not_a_reset():
+    """MySQL's counters_since is the clock less a whole-second uptime: it differs by a fraction on every snapshot."""
+    a = snap(0, {"q1": (1000, 5000)}, {"questions": 9000}, reset="2026-10-01T00:00:00.515129+00:00")
+    b = snap(60, {"q1": (1360, 6800)}, {"questions": 9720}, reset="2026-10-01T00:00:00.046285+00:00")
+    iv = interval_between(a, b)
+    assert iv["counters_reset"] is False and iv["elapsed_s"] == 3600
+    assert iv["sql"]["q1"]["calls"] == 360 and iv["load_profile"]["questions"] == 720
+
+
+def test_rates_after_a_reset_cover_the_time_since_it():
+    """A steady 1 call/s: a reset 15 minutes before the baseline's end must not read as calls going up."""
+    since = (T0 + timedelta(minutes=45)).isoformat()
+    a = snap(0, {"q1": (90000, 90000)}, {"xact_commit": 90000})
+    b = snap(60, {"q1": (900, 900)}, {"xact_commit": 900}, reset=since)
+    c = snap(120, {"q1": (4500, 4500)}, {"xact_commit": 4500}, reset=since)
+    ref = interval_between(a, b)
+    assert ref["counters_reset"] is True and ref["elapsed_s"] == 900
+    out = compare(c, b, a)
+    assert out["load_profile"]["xact_commit"]["pct"] == 0 and out["sql"]["changed"][0]["calls_pct"] == 0
+    assert not {"sql_volume", "throughput_drop"} & {f["kind"] for f in out["findings"]}
+    assert out["reference"]["counters_reset"] is True and "since then" in out["reference"]["note"]
+
+
+def test_a_reset_of_unknown_time_gives_no_rates():
+    """PostgreSQL without a stats_reset: the counters fell, and what they now hold may be days of another server."""
+    a = snap(0, {"q1": (400000, 400000)}, {"blks_hit": 5, "xact_commit": 2900000}, reset=None)
+    b = snap(180, {"q1": (1500, 1500)}, {"blks_hit": 9, "xact_commit": 1080000}, reset=None)
+    c = snap(240, {"q1": (2600, 2600)}, {"blks_hit": 12, "xact_commit": 1086700}, reset=None)
+    ref = interval_between(a, b)
+    assert ref["counters_reset"] is True and ref["elapsed_s"] is None
+    assert ref["load_profile"]["blks_hit"] == 9  # every counter restarts, also one listed before the one that fell
+    out = compare(c, b, a)
+    assert out["load_profile"]["xact_commit"]["pct"] is None and out["load_profile"]["xact_commit"]["current"] == 6700
+    assert not {"sql_volume", "throughput_drop"} & {f["kind"] for f in out["findings"]}
+    assert "not known" in out["reference"]["note"]
+    b["load_profile"]["deadlocks"] = 7  # over an unknown time, not in this window
+    alone = compare(b, a)
+    assert alone["load"]["sentence"] == "" and "deadlocks" not in {f["kind"] for f in alone["findings"]}
+
+
+def test_a_reset_time_without_a_zone_gives_no_rates():
+    """SQL Server and Oracle report their start on the database's own clock."""
+    iv = interval_between(snap(0, {}, reset="2026-11-01T00:00:00"), snap(60, {}, reset="2026-11-05T10:30:00"))
+    assert iv["counters_reset"] is True and iv["elapsed_s"] is None
+
+
+def test_an_idle_window_has_no_cache_hit_ratio():
+    a, b = (snap(m, {}, {"blks_hit": 19, "blks_read": 922, "cache_hit_ratio": -47.5263}) for m in (0, 60))
+    assert interval_between(a, b)["load_profile"]["cache_hit_ratio"] is None
+
+
+def test_shares_moving_across_a_restart_are_low():
+    since = (T0 + timedelta(minutes=70)).isoformat()
+    busy = {"blks_hit": 100, "blks_read": 900}
+    a, b, c = snap(0, {}), snap(60, {}), snap(120, {}, busy, reset=since)
+    b["wait_events"] = [{"class": "IO", "event": "x", "count": 100000}]
+    c["wait_events"] = [{"class": "Lock", "event": "y", "count": 50}]
+    found = {f["kind"]: f["severity"] for f in compare(c, b, a)["findings"]}
+    assert found["wait_shift"] == "low" and found["cache_hit_drop"] == "low"
+
+
+def test_a_reset_just_before_the_snapshot_is_known_but_has_no_rate():
+    a = snap(0, {"q1": (90000, 90000)}, {"xact_commit": 90000})
+    b = snap(60, {"q1": (240, 240)}, {"xact_commit": 240, "deadlocks": 2}, reset=(T0 + timedelta(minutes=56)).isoformat())
+    iv = interval_between(a, b)
+    assert iv["counters_reset"] is True and iv["elapsed_s"] is None and iv["covered_s"] == 240
+    out = compare(b, a)
+    assert "240 s before the end" in out["current"]["note"] and "not known" not in out["current"]["note"]
+    assert out["load_profile"]["xact_commit"]["current_per_s"] is None
+    assert "deadlocks" in {f["kind"] for f in out["findings"]}  # they happened in this window
+
+
+def test_deadlocks_in_a_window_without_a_length_are_reported():
+    awr = {"engine": "oracle", "metrics_kind": "interval", "captured_at": T0.isoformat(), "load_profile": {"deadlocks": 1}}
+    assert "deadlocks" in {f["kind"] for f in compare(awr, None)["findings"]}
+
+
+def test_one_counter_falling_under_a_known_start_is_not_a_reset():
+    """SQL Server's blks_hit is lookups less reads: it falls in a window that reads a lot, and nothing restarted."""
+    start = "2026-11-01T00:00:00"
+    a = snap(0, {}, {"blks_hit": 99000, "blks_read": 1000, "batch_requests": 1000, "deadlocks": 2}, reset=start)
+    b = snap(60, {}, {"blks_hit": 70000, "blks_read": 80000, "batch_requests": 5000, "deadlocks": 3}, reset=start)
+    iv = interval_between(a, b)
+    assert iv["counters_reset"] is False and iv["elapsed_s"] == 3600
+    assert iv["load_profile"]["batch_requests"] == 4000 and iv["load_profile"]["deadlocks"] == 1
+    assert iv["load_profile"]["blks_hit"] == 0 and iv["load_profile"]["cache_hit_ratio"] == 0  # not the lifetime level
+    before = snap(-60, {}, {"blks_hit": 90000, "blks_read": 900, "batch_requests": 0, "deadlocks": 2}, reset=start)
+    assert "cache_hit_drop" in {f["kind"] for f in compare(b, a, before)["findings"]}
+
+
+def test_the_reset_note_leaves_query_store_statements_out():
+    def qs(minutes, calls, start):
+        s = snap(minutes, {"q": (calls, calls * 50)}, reset=start)
+        window = {"start": (T0 + timedelta(minutes=minutes - 60)).isoformat(), "end": s["captured_at"]}
+        return dict(s, top_sql_kind="interval", top_sql_window=window)
+
+    out = compare(qs(120, 14400, "2026-11-05T11:30:00"), qs(60, 3600, "2026-11-01T00:00:00"), qs(0, 3600, "2026-11-01T00:00:00"))
+    assert out["load_profile"]["xact_commit"]["current_per_s"] is None  # the load restarted at an unknown time
+    assert out["sql"]["changed"][0]["calls_pct"] == 300 and "compared as usual" in out["current"]["note"]
+
+
+def test_mysql_start_does_not_move_with_the_time_a_collect_takes(monkeypatch):
+    from types import SimpleNamespace
+
+    from dbtriage.collectors import mysql
+
+    clock = [T0]
+
+    class Cursor:
+        def execute(self, sql, args=None):
+            self.sql = sql
+            if "performance_schema" in sql:
+                clock[0] += timedelta(seconds=40)  # a slow collect
+
+        def fetchall(self):
+            return [{"Variable_name": "Uptime", "Value": "1000"}] if "global status" in self.sql else []
+
+        def fetchone(self):
+            return {"db": "app"}
+
+    monkeypatch.setattr(mysql, "utcnow", lambda: clock[0])
+    monkeypatch.setattr(mysql, "connect", lambda target: SimpleNamespace(cursor=Cursor, close=lambda: None))
+    target = SimpleNamespace(name="m", top_n=5, extra={})
+    summary = mysql.MySQLCollector(target).collect(SimpleNamespace(as_dict=dict)).summary
+    assert summary["counters_since"] == (T0 - timedelta(seconds=1000)).isoformat()
