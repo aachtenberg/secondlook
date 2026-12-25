@@ -190,6 +190,8 @@ def interval_between(a: dict, b: dict) -> dict:
         va = la.get(k)
         if _is_gauge(k) or vb is None:
             lp[k] = vb
+        elif k == "blks_hit" and va is not None and vb < va and not reset:
+            lp[k] = 0  # SQL Server's is lookups less reads: more was read from disk than looked up, so nothing counts as a hit
         elif va is None or reset or vb < va:
             lp[k] = vb  # counters (or this one) restarted: the later value is all there is
         else:

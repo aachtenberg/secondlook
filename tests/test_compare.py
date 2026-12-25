@@ -320,7 +320,9 @@ def test_one_counter_falling_under_a_known_start_is_not_a_reset():
     iv = interval_between(a, b)
     assert iv["counters_reset"] is False and iv["elapsed_s"] == 3600
     assert iv["load_profile"]["batch_requests"] == 4000 and iv["load_profile"]["deadlocks"] == 1
-    assert iv["load_profile"]["blks_hit"] == 70000
+    assert iv["load_profile"]["blks_hit"] == 0 and iv["load_profile"]["cache_hit_ratio"] == 0  # not the lifetime level
+    before = snap(-60, {}, {"blks_hit": 90000, "blks_read": 900, "batch_requests": 0, "deadlocks": 2}, reset=start)
+    assert "cache_hit_drop" in {f["kind"] for f in compare(b, a, before)["findings"]}
 
 
 def test_the_reset_note_leaves_query_store_statements_out():
